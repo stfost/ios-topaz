@@ -56,6 +56,22 @@ jobs:
           git -C dxb checkout -q FETCH_HEAD
           # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
           cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
+                    cat << 'EOF' > dxb/patches/0000-xcode16-iorpc.sh
+          #!/bin/bash
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('iokit/IOKit/IORPC.h')
+          t = p.read_text()
+          if 'kernelContent' not in t:
+              t, n = re.subn(r'(uint32_t\s+replySize;\s*\n)(\};)', r'\1#ifdef KERNEL\n\tIORPCMessage * kernelContent;\n#endif\n\2', t, count=1)
+              assert n == 1, 'IORPC.h struct IORPC not found'
+              p.write_text(t)
+              print('Patched IORPC.h for Xcode 16 iig')
+          PY
+          EOF
+          chmod +x dxb/patches/0000-xcode16-iorpc.sh
           # libfirehose_kernel is built arm64e-only; the SWEET kernel is plain arm64.
           # topaz: Cortex-A53/A73 (ARMv8.0), so the same -mcpu as the kernel
           # (clang's apple-m1 default emits LSE atomics and LDAPR)
