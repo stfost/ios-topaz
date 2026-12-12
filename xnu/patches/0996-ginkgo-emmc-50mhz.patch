@@ -1,0 +1,51 @@
+diff -ruN a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c	2026-12-09 21:53:38.307340063 +0500
++++ b/bsd/dev/sweet_ufs.c	2026-12-09 21:53:38.309150108 +0500
+@@ -607,6 +607,7 @@
+ 			uint32_t rdy = write ? EMMC_INT_BUF_WR_RDY : EMMC_INT_BUF_RD_RDY;
+ 			for (uint32_t s = 0; s < chunk; s++) {
+ 				dl = emmc_deadline_ms(1000);
++				uint32_t spins = 0;
+ 				for (;;) {
+ 					st = emmc_rd32(EMMC_REG_INT_STATUS);
+ 					if (st & (rdy | EMMC_INT_ERR)) {
+@@ -616,7 +617,9 @@
+ 						st = 0;
+ 						goto fail_io;
+ 					}
+-					delay(1);
++					if (++spins > 256) {
++						delay(1);
++					}
+ 				}
+ 				if (st & EMMC_INT_ERR) {
+ 					goto fail_io;
+@@ -820,7 +823,27 @@
+ 			}
+ 		}
+ 	}
+-	printf("SWEET EMMC: ready (%s-bit 19.2 MHz PIO, 64 KiB chunks)\n", wide ? "8" : "1");
++	uint32_t force_slow = 0;
++	(void)PE_parse_boot_argn("emmc_slow", &force_slow, sizeof(force_slow));
++	bool hs50 = false;
++	if (wide && !force_slow && emmc_cmd(6u, 0x03b90100u, 0x1au, NULL) == 0) {
++		delay(2000);
++		if (emmc_wait_ready() == 0) {
++			emmc_wr8(EMMC_REG_HOST_CTRL, 0x24u);    /* 8-bit + High Speed */
++			emmc_set_sdclk((2u << 8) | 11u, 0u, 0u, 0u);  /* GPLL0_OUT_AUX2 300 MHz / 6 = 50 MHz */
++			if (emmc_wait_ready() == 0 && emmc_rw_sectors(0, 1, bounce, false) == 0 &&
++			    bounce[510] == 0x55 && bounce[511] == 0xaa) {
++				hs50 = true;
++			} else {
++				printf("SWEET EMMC: 50 MHz HS failed, falling back to 19.2 MHz\n");
++				emmc_wr8(EMMC_REG_HOST_CTRL, 0x20u);
++				emmc_set_sdclk(1u, 0u, 0u, 0u);
++				(void)emmc_cmd(6u, 0x03b90000u, 0x1au, NULL);
++				(void)emmc_wait_ready();
++			}
++		}
++	}
++	printf("SWEET EMMC: ready (%s-bit %s MHz PIO, 64 KiB chunks)\n", wide ? "8" : "1", hs50 ? "50" : "19.2");
+ 	return 0;
+ }
+ 

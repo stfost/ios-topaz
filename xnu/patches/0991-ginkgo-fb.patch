@@ -1,0 +1,114 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 18:09:42.226086236 +0500
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 18:09:42.257454079 +0500
+@@ -352,8 +352,12 @@
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+-	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
++	int fb_direct = 1;
++	(void)PE_parse_boot_argn("sweetfb_direct", &fb_direct, sizeof(fb_direct));
++	if (fb_direct != 0) {
++		fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
++		fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
++	}
+ 	topaz_adreno_init();
+ 	setProperty("RedwoodWaitsForGPU", true);         /* present() waits for the GPU (eagl.c reads it) */
+ 	fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
+@@ -361,12 +365,19 @@
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+ 	fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+ 	fBlLock = IOLockAlloc();
+-	fBlLevel = 0x133;                       /* panel init level (stock DT) */
++	int bl8 = 1;
++	(void)PE_parse_boot_argn("sweetbl_8bit", &bl8, sizeof(bl8));
++	fBlLevel = bl8 ? 0x7ff : 0x133;         /* full brightness on 8-bit panels (ginkgo) */
+ 	fBlSent = ~0u;
+ 	fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
+ 	if (fDsi != NULL) {
+-		IOLog("SWEET FB: DSI0 ctrl %#x, brightness via DCS 0x51\n", *(volatile uint32_t *)(fDsi + 0x004));
++		IOLog("SWEET FB: DSI0 ctrl %#x, brightness via DCS 0x51 (%s)\n",
++		    *(volatile uint32_t *)(fDsi + 0x004), bl8 ? "8-bit" : "11-bit");
+ 		setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
++		if (bl8) {
++			setPanelLevel(fBlLevel);
++			fBlSent = fBlLevel;
++		}
+ 		/*
+ 		 * Off unless sweetbl=1: with a backlight service CoreBrightness also
+ 		 * runs digital dimming, a colour filter over every frame, which the
+@@ -1006,7 +1017,9 @@
+ 	 */
+ 	static int hs = -1;
+ 	if (hs < 0) {
+-		hs = 0;
++		int bl8 = 1;
++		(void)PE_parse_boot_argn("sweetbl_8bit", &bl8, sizeof(bl8));
++		hs = bl8 ? 1 : 0;
+ 		(void)PE_parse_boot_argn("sweetdsi_hs", &hs, sizeof(hs));
+ 	}
+ 	dsi_wr(fDsi, 0x03c, hs ? (dma & ~(1u << 26)) : (dma | (1u << 26)));
+@@ -1044,12 +1057,26 @@
+ void
+ AppleCLCD::setPanelOn(bool on)
+ {
+-	uint8_t first[4] = { (uint8_t)(on ? 0x11 : 0x28), 0, 0x05, 0x80 };
+-	uint8_t second[4] = { (uint8_t)(on ? 0x29 : 0x10), 0, 0x05, 0x80 };
++	static int bl8 = -1;
++	if (bl8 < 0) {
++		bl8 = 1;
++		(void)PE_parse_boot_argn("sweetbl_8bit", &bl8, sizeof(bl8));
++	}
+ 	bool done = true;
+ 	if (!on) {
+ 		setPanelLevel(0);
+ 	}
++	if (bl8) {
++		/* ginkgo IPS LCD TDDI (NT36672A): skip 0x10/0x11 sleep-in/out so touch MCU stays alive */
++		uint8_t cmd[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
++		IOLockLock(fBlLock);
++		done &= dsiSend(cmd, NULL, 0);
++		IOLockUnlock(fBlLock);
++		IOLog("SWEET FB: panel display %s (tddi): %s\n", on ? "on" : "off", done ? "done" : "NO DONE");
++		return;
++	}
++	uint8_t first[4] = { (uint8_t)(on ? 0x11 : 0x28), 0, 0x05, 0x80 };
++	uint8_t second[4] = { (uint8_t)(on ? 0x29 : 0x10), 0, 0x05, 0x80 };
+ 	IOLockLock(fBlLock);
+ 	done &= dsiSend(first, NULL, 0);
+ 	IOLockUnlock(fBlLock);
+@@ -1067,13 +1094,30 @@
+ void
+ AppleCLCD::setPanelLevel(uint32_t level)
+ {
+-	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
++	static int bl8 = -1;
++	if (bl8 < 0) {
++		bl8 = 1;
++		(void)PE_parse_boot_argn("sweetbl_8bit", &bl8, sizeof(bl8));
++	}
++	bool done;
+ 	IOLockLock(fBlLock);
+-	bool done = dsiDcsLong(cmd, sizeof(cmd));
++	if (bl8) {
++		uint8_t lvl8 = 0;
++		if (level > 0) {
++			uint32_t s = (level * 255u + 0x3ffu) / 0x7ffu;
++			lvl8 = (uint8_t)(s > 255u ? 255u : (s < 1u ? 1u : s));
++		}
++		uint8_t cmd2[2] = { 0x51, lvl8 };
++		done = dsiDcsLong(cmd2, sizeof(cmd2));
++	} else {
++		uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
++		done = dsiDcsLong(cmd, sizeof(cmd));
++	}
+ 	IOLockUnlock(fBlLock);
+ 	static uint32_t logs;
+ 	if (logs++ < 8 || !done) {
+-		IOLog("SWEET FB: panel level %#x: %s\n", level, done ? "done" : "NO DONE");
++		IOLog("SWEET FB: panel level %#x (%s): %s\n", level, bl8 ? "8-bit" : "11-bit",
++		    done ? "done" : "NO DONE");
+ 	}
+ }
+ 

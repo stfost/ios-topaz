@@ -34,10 +34,10 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
  * are this iOS 16.7.16 cache's.)
  */
 #define CACHE_BASE              0x180000000UL
-#define VT_GLES_CONTEXT         0x1d5b2f6e8UL   /* vtable for CA::OGL::GLESContext */
+#define VT_GLES_CONTEXT         0x1d5b3b540UL   /* vtable for CA::OGL::GLESContext */
 #define VSLOT(vtable, offset)   ((vtable) + 0x10 + (offset))
-#define FN_FUNCTION_SUPPORTED   0x1884b2164UL   /* CA::OGL::GLContext::function_supported() const */
-#define FN_FUNCTION_UNIFORM     0x1884b21acUL   /* CA::OGL::GLContext::function_uniform(unsigned, unsigned long, unsigned long, float const*) */
+#define FN_FUNCTION_SUPPORTED   0x1884a9308UL   /* CA::OGL::GLContext::function_supported() const */
+#define FN_FUNCTION_UNIFORM     0x1884a9350UL   /* CA::OGL::GLContext::function_uniform(unsigned, unsigned long, unsigned long, float const*) */
 
 static uintptr_t slide;
 

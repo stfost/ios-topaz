@@ -1,0 +1,139 @@
+diff -ruN a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c	2026-12-12 13:59:55.415478012 +0500
++++ b/bsd/dev/sweet_usb.c	2026-12-12 13:59:55.418868825 +0500
+@@ -490,6 +490,127 @@
+ 	ud_start_trb(EP_RX, UD_TRB_RX, UD_RX, UD_FRAME_MAX, TRBCTL_NORMAL);
+ }
+ 
++/*
++ * ginkgo remote reboot over USB CDC-ECM (UDP dst port 5141):
++ *   "GINKGO_BOOTLOADER" -> PM6125 PON_SOFT_RB_SPARE mode=2 (fastboot) + PSCI SYSTEM_RESET
++ *   "GINKGO_RECOVERY"   -> PM6125 PON_SOFT_RB_SPARE mode=1 (recovery) + PSCI SYSTEM_RESET
++ *   "GINKGO_REBOOT"     -> PM6125 PON_SOFT_RB_SPARE mode=0 (normal)   + PSCI SYSTEM_RESET
++ *   "GINKGO_POWEROFF"   -> PSCI SYSTEM_OFF
++ * Runs directly inside ud_thread() so it works even if SpringBoard/backboardd/GPU hang.
++ */
++static void
++ginkgo_spmi_reboot(uint32_t mode)
++{
++	if (mode == 0xffu) {
++		printf("GINKGO REBOOT: PSCI SYSTEM_OFF\n");
++		delay(50000);
++		register uint64_t x0 __asm__("x0") = 0x84000008ULL;
++		__asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "cc", "memory");
++		return;
++	}
++
++	vm_offset_t core = ml_io_map(0x01c40000ULL, 0x2000);
++	vm_offset_t cnfg = ml_io_map(0x01c0a000ULL, 0x1000);
++	vm_offset_t obs  = ml_io_map(0x03e00000ULL, 0x10000);
++	uint16_t apid = 0xffffu;
++	uint8_t old_val = 0, new_val = 0;
++	uint32_t wr_st = 0;
++
++	if (core && cnfg && obs) {
++		uint32_t feat = *(volatile uint32_t *)(core + 0x04u);
++		uint32_t count = feat & 0x7ffu;
++		if (count == 0 || count > 512) {
++			count = 512;
++		}
++		for (uint32_t i = 0; i < count; i++) {
++			uint32_t map = *(volatile uint32_t *)(core + 0x900u + 4u * i);
++			if (map == 0 || ((map >> 8) & 0xfffu) != 0x008u) {
++				continue;
++			}
++			uint32_t owner = *(volatile uint32_t *)(cnfg + 0x700u + 4u * i) & 7u;
++			if (apid == 0xffffu || owner == 0) {
++				apid = (uint16_t)i;
++			}
++		}
++		if (apid != 0xffffu) {
++			/* Read PON_SOFT_RB_SPARE (0x088f) via observer channel */
++			uint32_t ooff = 0x80u * apid;
++			__asm__ volatile("dmb oshst" ::: "memory");
++			*(volatile uint32_t *)(obs + ooff) = (1u << 27) | (0x8fu << 4);
++			__asm__ volatile("dsb osh" ::: "memory");
++			for (unsigned i = 0; i < 1000; i++) {
++				uint32_t st = *(volatile uint32_t *)(obs + ooff + 0x08u);
++				if (st & 1u) {
++					old_val = (uint8_t)(*(volatile uint32_t *)(obs + ooff + 0x18u));
++					break;
++				}
++				delay(1);
++			}
++			/* PM6125 (pm8998-pon GEN2_REASON_SHIFT = 1, bits [7:1]) */
++			new_val = (uint8_t)((old_val & 0x01u) | ((mode & 0x7fu) << 1));
++			vm_offset_t ch = ml_io_map(0x01e00000ULL + 0x10000ULL * (uint64_t)apid, 0x1000);
++			if (ch) {
++				*(volatile uint32_t *)(ch + 0x10u) = (uint32_t)new_val; /* WDATA0 */
++				__asm__ volatile("dmb oshst" ::: "memory");
++				*(volatile uint32_t *)(ch + 0x00u) = (0u << 27) | (0x8fu << 4); /* EXT_WRITEL, 1 byte */
++				__asm__ volatile("dsb osh" ::: "memory");
++				for (unsigned i = 0; i < 1000; i++) {
++					wr_st = *(volatile uint32_t *)(ch + 0x08u);
++					if (wr_st & 1u) {
++						break;
++					}
++					delay(1);
++				}
++			}
++		}
++	}
++
++	printf("GINKGO REBOOT: mode=%u apid=%u old=%#x new=%#x st=%#x -> PSCI SYSTEM_RESET\n",
++	    mode, apid, old_val, new_val, wr_st);
++	delay(50000);
++	{
++		register uint64_t x0 __asm__("x0") = 0x84000009ULL; /* PSCI SYSTEM_RESET */
++		__asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "cc", "memory");
++	}
++	{
++		register uint64_t x0 __asm__("x0") = 0xC4000012ULL; /* PSCI SYSTEM_RESET2 fallback */
++		register uint64_t x1 __asm__("x1") = 0;
++		register uint64_t x2 __asm__("x2") = 0;
++		__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2) : : "x3", "cc", "memory");
++	}
++}
++
++static void
++ginkgo_check_reboot_pkt(const uint8_t *f, uint32_t len)
++{
++	if (len < 42 || f[12] != 0x08 || f[13] != 0x00) {
++		return; /* not IPv4 */
++	}
++	if ((f[14] >> 4) != 4 || f[23] != 17) {
++		return; /* not UDP */
++	}
++	uint32_t ihl = (uint32_t)(f[14] & 0x0fu) * 4u;
++	uint32_t udp_off = 14u + ihl;
++	if (ihl < 20u || len < udp_off + 8u) {
++		return;
++	}
++	uint16_t dport = (uint16_t)(((uint16_t)f[udp_off + 2] << 8) | f[udp_off + 3]);
++	if (dport != 5141u) {
++		return;
++	}
++	const uint8_t *pay = f + udp_off + 8u;
++	uint32_t pay_len = len - (udp_off + 8u);
++	if (pay_len >= 17 && memcmp(pay, "GINKGO_BOOTLOADER", 17) == 0) {
++		ginkgo_spmi_reboot(2);
++	} else if (pay_len >= 15 && memcmp(pay, "GINKGO_RECOVERY", 15) == 0) {
++		ginkgo_spmi_reboot(1);
++	} else if (pay_len >= 13 && memcmp(pay, "GINKGO_REBOOT", 13) == 0) {
++		ginkgo_spmi_reboot(0);
++	} else if (pay_len >= 15 && memcmp(pay, "GINKGO_POWEROFF", 15) == 0) {
++		ginkgo_spmi_reboot(0xff);
++	}
++}
++
+ static void
+ ud_rx_done(void)
+ {
+@@ -497,6 +618,7 @@
+ 	ud_sync(UD_TRB_RX, 16);
+ 	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
+ 	ud_sync(UD_RX, UD_FRAME_MAX);
++	ginkgo_check_reboot_pkt((const uint8_t *)(ud.dma + UD_RX), len);
+ 	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+ 		/*
+ 		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket

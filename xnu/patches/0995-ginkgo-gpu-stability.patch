@@ -1,0 +1,268 @@
+diff -ruN a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp	2026-12-10 00:15:03.471944779 +0500
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp	2026-12-10 00:15:03.556617716 +0500
+@@ -886,7 +886,7 @@
+ 		 * allocSize was often someone else's page: garbage in text textures.
+ 		 */
+ 		uint64_t need = s->wrapped ? s->memory->getLength() : s->allocSize;
+-		if (phys == 0 || length < need || phys + need > (1ull << 36) || (s->wrapped && s->wrapDelta != 0)) {
++		if (phys == 0 || length < need || phys + need > 0x100000000ull || (s->wrapped && s->wrapDelta != 0)) {
+ 			static uint32_t told;
+ 			if (told++ < 16) {
+ 				IOLog("RedwoodGPU: surface %u (%ux%u, %u bytes) not shared: phys %#llx, contiguous %llu bytes, "
+diff -ruN a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp	2026-12-10 00:15:03.473268099 +0500
++++ b/iokit/Kernel/arm/SweetSurface.cpp	2026-12-10 00:15:03.556501172 +0500
+@@ -167,17 +167,18 @@
+  * A buffer goes back when its surface is freed and nobody else holds the memory. (A first try,
+  * before the guard rows, let the GPU's last tiles run into the next buffer: artifacts, a reboot.)
+  */
++#define SWEET_RES_BASE  0x9A000000ull       /* 192 MB static contiguous <4G pool (0x9A000000..0xA6000000) */
+ #define SWEET_RES_SIZE  (12u << 20)
+-#define SWEET_RES_COUNT 10
+-static IOBufferMemoryDescriptor *sweet_res_free[SWEET_RES_COUNT];  /* sweet_surface_lock */
++#define SWEET_RES_COUNT 16
++static IOMemoryDescriptor *sweet_res_free[SWEET_RES_COUNT];  /* sweet_surface_lock */
+ /* freed while something still held the memory (a mapping, the GPU): ours again once it lets go */
+-static IOBufferMemoryDescriptor *sweet_res_wait[2 * SWEET_RES_COUNT];
++static IOMemoryDescriptor *sweet_res_wait[2 * SWEET_RES_COUNT];
+ 
+ static void
+ sweet_res_fill(void)
+ {
+ 	static bool filled;
+-	IOBufferMemoryDescriptor *mem[SWEET_RES_COUNT];
++	IOMemoryDescriptor *mem[SWEET_RES_COUNT];
+ 	unsigned n = 0;
+ 
+ 	if (filled) {
+@@ -185,9 +186,9 @@
+ 	}
+ 	filled = true;
+ 	for (; n < SWEET_RES_COUNT; n++) {
+-		mem[n] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, SWEET_RES_SIZE,
+-		    0x0000000FFFFFC000ull);
++		mem[n] = IOMemoryDescriptor::withPhysicalAddress(
++		    (IOPhysicalAddress)(SWEET_RES_BASE + (uint64_t)n * SWEET_RES_SIZE),
++		    SWEET_RES_SIZE, kIODirectionInOut);
+ 		if (mem[n] == NULL) {
+ 			break;
+ 		}
+@@ -197,13 +198,14 @@
+ 		sweet_res_free[i] = mem[i];
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+-	IOLog("SWEET SURF: %u contiguous buffers of %u MB set aside for screen-sized surfaces\n", n, SWEET_RES_SIZE >> 20);
++	IOLog("SWEET SURF: %u contiguous buffers of %u MB set aside at %#llx for screen-sized surfaces\n",
++	    n, SWEET_RES_SIZE >> 20, (unsigned long long)SWEET_RES_BASE);
+ }
+ 
+-static IOBufferMemoryDescriptor *
++static IOMemoryDescriptor *
+ sweet_res_take(uint64_t size)
+ {
+-	IOBufferMemoryDescriptor *mem = NULL;
++	IOMemoryDescriptor *mem = NULL;
+ 
+ 	if (size > SWEET_RES_SIZE) {
+ 		return NULL;
+@@ -228,24 +230,27 @@
+ static bool
+ sweet_res_give(IOMemoryDescriptor *md)
+ {
+-	IOBufferMemoryDescriptor *mem = OSDynamicCast(IOBufferMemoryDescriptor, md);
+ 	bool kept = false;
+ 
+-	if (mem == NULL || mem->getCapacity() != SWEET_RES_SIZE) {
++	if (md == NULL || md->getLength() != SWEET_RES_SIZE) {
++		return false;
++	}
++	IOPhysicalAddress pa = md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++	if (pa < SWEET_RES_BASE || pa >= SWEET_RES_BASE + (uint64_t)SWEET_RES_COUNT * SWEET_RES_SIZE) {
+ 		return false;
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+-	if (mem->getRetainCount() == 1) {
++	if (md->getRetainCount() == 1) {
+ 		for (unsigned i = 0; i < SWEET_RES_COUNT && !kept; i++) {
+ 			if (sweet_res_free[i] == NULL) {
+-				sweet_res_free[i] = mem;
++				sweet_res_free[i] = md;
+ 				kept = true;
+ 			}
+ 		}
+ 	}
+ 	for (unsigned i = 0; i < 2 * SWEET_RES_COUNT && !kept; i++) {
+ 		if (sweet_res_wait[i] == NULL) {
+-			sweet_res_wait[i] = mem;        /* (our reference stays: taken again only at retain count 1) */
++			sweet_res_wait[i] = md;        /* (our reference stays: taken again only at retain count 1) */
+ 			kept = true;
+ 		}
+ 	}
+@@ -316,7 +321,7 @@
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+-		kernelMap = memory->map(scanoutPhys || wrapped ? kIOMapDefaultCache : kIOMapWriteCombineCache);
++		kernelMap = memory->map(gpuPool ? kIOMapWriteCombineCache : kIOMapDefaultCache);
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
+@@ -1066,37 +1071,34 @@
+ 		}
+ 	}
+ 	if (ret == kIOReturnSuccess && s->memory == NULL) {
++		static int gpu_low = -1;        /* boot-arg gpu=1: surfaces the Adreno draws into stay below 4 GiB */
++		if (gpu_low < 0) {
++			uint32_t on = 0;
++			gpu_low = PE_parse_boot_argn("gpu", &on, sizeof(on)) && on != 0;
++		}
++		if (gpu_low && s->width >= 1000 && s->height >= 2000 && s->bytesPerElement == 4) {
++			sweet_res_fill();
++			uint64_t take = sweet_round_upage(s->allocSize + 64ull * s->bytesPerRow);
++			IOMemoryDescriptor *rmd = sweet_res_take(take);
++			if (rmd != NULL) {
++				s->memory = rmd;
++				s->mapCache = kIOMapDefaultCache;
++				uintptr_t va = s->kernelAddress();
++				if (va != 0) {
++					bzero((void *)va, s->allocSize);
++				}
++				if (!sweet_surface_publish(s)) {
++					ret = kIOReturnNoResources;
++				}
++			}
++		}
++	}
++	if (ret == kIOReturnSuccess && s->memory == NULL) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			static int gpu_low = -1;        /* boot-arg gpu=1: surfaces the Adreno draws into stay below 4 GiB */
+-			if (gpu_low < 0) {
+-				uint32_t on = 0;
+-				gpu_low = PE_parse_boot_argn("gpu", &on, sizeof(on)) && on != 0;
+-			}
+-			/*
+-			 * gpu=1: physically contiguous memory (up to 16 MB: a full screen, 1125x2436, is 11 MB), so that the Adreno, whose
+-			 * addresses are physical with the SMMU in pass-through, reads the surface where it
+-			 * is: eagl binds it as a texture instead of copying it into one at every change
+-			 * (glBindTexture was 3 ms of an 8 ms frame). Fall back to ordinary pages.
+-			 */
+-			/*
+-			 * gpu=1: 64 rows more than the picture, as for the pool's screens: the GPU writes whole
+-			 * tiles, and the rows past the height (2436 is no multiple of a tile) went into whatever
+-			 * pages came next. (The descriptor keeps them: RedwoodGPU gives them to the GPU.)
+-			 */
+-			uint64_t take = gpu_low ? sweet_round_upage(s->allocSize + 64ull * s->bytesPerRow) : s->allocSize;
+-			if (gpu_low) {
+-				sweet_res_fill();
+-				if (s->width >= 1000 && s->height >= 2000 && s->bytesPerElement == 4) {
+-					mem = sweet_res_take(take);
+-				}
+-			}
+-			if (mem == NULL && gpu_low && take <= (16u << 20)) {
+-				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, take,
+-				    0x0000000FFFFFC000ull);
+-			}
++			uint64_t take = s->allocSize;
++			/* Screen-sized BGRA surfaces use static 192 MB SWEET_RES above; avoid runtime vm_page_find_contiguous stalls. */
+ 			if (mem == NULL) {
+ 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 				    kIODirectionInOut | kIOMemoryKernelUserShared, take, SWEET_UPAGE);
+diff -ruN a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+--- a/iokit/Kernel/arm/TopazAdreno.cpp	2026-12-10 00:15:03.475888703 +0500
++++ b/iokit/Kernel/arm/TopazAdreno.cpp	2026-12-10 00:15:03.556280753 +0500
+@@ -160,9 +160,9 @@
+  * the GPU's, mapped write-combined (Normal non-cacheable: no cache upkeep).
+  */
+ #define GPU_POOL_BASE       0x90000000ull
+-#define GPU_POOL_SIZE       0x40000000ull       /* 1 GB */
++#define GPU_POOL_SIZE       0x0A000000ull       /* 160 MB (0x90000000..0x9A000000) */
+ #define GPU_POOL_UNIT       0x10000ull          /* 64 KB */
+-#define GPU_POOL_CHUNK      0x4000000ull        /* 64 MB: mapped on first use (1 GB at once is more IO space than there is) */
++#define GPU_POOL_CHUNK      0x02000000ull       /* 32 MB x 5 chunks */
+ #define GPU_POOL_CHUNKS     (GPU_POOL_SIZE / GPU_POOL_CHUNK)
+ static uint8_t *gpu_chunk_va[GPU_POOL_CHUNKS];
+ static bool gpu_pool_ready;
+@@ -238,6 +238,9 @@
+ 	return gpu_midmem != 0;
+ }
+ 
++#define GPU_POOL_GUARD      0x10000ull          /* 64 KiB guard between pool buffers */
++static IOLock *pool_lock;
++
+ /* Contiguous GPU memory below 4 GiB: physical address, kernel address (write-combined). 0: none left. */
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+ uint64_t
+@@ -249,10 +252,13 @@
+ 		return 0;
+ 	}
+ 
+-	size = (size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1);
++	size = ((size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1)) + GPU_POOL_GUARD;
+ 	if (size > GPU_POOL_CHUNK - GPU_POOL_UNIT) {
+ 		return 0;
+ 	}
++	if (pool_lock != NULL) {
++		IOLockLock(pool_lock);
++	}
+ 	if (!gpu_pool_ready) {
+ 		/* one range per chunk, a unit short so that neighbours never merge: no buffer crosses a chunk */
+ 		for (uint64_t c = 0; c < GPU_POOL_CHUNKS; c++) {
+@@ -262,6 +268,9 @@
+ 	}
+ 	pa = range_alloc(pool_free, &pool_free_count, size);
+ 	if (pa == 0) {
++		if (pool_lock != NULL) {
++			IOLockUnlock(pool_lock);
++		}
+ 		return 0;
+ 	}
+ 	unsigned c = (unsigned)((pa - GPU_POOL_BASE) / GPU_POOL_CHUNK);
+@@ -276,12 +285,18 @@
+ 			OSSafeReleaseNULL(map);
+ 			OSSafeReleaseNULL(md);
+ 			range_free(pool_free, &pool_free_count, 2048, pa, size);
++			if (pool_lock != NULL) {
++				IOLockUnlock(pool_lock);
++			}
+ 			return 0;
+ 		}
+ 	}
+ 	if (va != NULL) {
+ 		*va = gpu_chunk_va[c] + (pa - GPU_POOL_BASE - c * GPU_POOL_CHUNK);
+ 	}
++	if (pool_lock != NULL) {
++		IOLockUnlock(pool_lock);
++	}
+ 	return pa;
+ }
+ 
+@@ -296,9 +311,15 @@
+ static void
+ pool_give_back(uint64_t pa, uint64_t size)
+ {
+-	size = (size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1);
++	size = ((size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1)) + GPU_POOL_GUARD;
+ 	if (pa >= GPU_POOL_BASE && pa + size <= GPU_POOL_BASE + GPU_POOL_SIZE) {
++		if (pool_lock != NULL) {
++			IOLockLock(pool_lock);
++		}
+ 		range_free(pool_free, &pool_free_count, 2048, pa, size);
++		if (pool_lock != NULL) {
++			IOLockUnlock(pool_lock);
++		}
+ 	}
+ }
+ /* boot-arg gpu_identity (default 1): the SMMU passes addresses through (TopazGpuW G1), GPU VA = PA */
+@@ -1203,6 +1224,7 @@
+ 		core_mhz = mhz;                                 /* (checked against the OPP table in power_up) */
+ 	}
+ 	hw_lock = IOLockAlloc();
++	pool_lock = IOLockAlloc();
+ 	if (kernel_thread_start(topaz_adreno_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}

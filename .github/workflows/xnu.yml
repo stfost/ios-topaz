@@ -15,8 +15,11 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      runner:
+        description: GitHub Actions macOS runner label (macos-15 arm64 has prebuilt Homebrew bottles)
+        default: "macos-15"
   push:
-    branches: [main]
+    branches: [main, ginkgo]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -39,12 +42,15 @@ env:
   CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines
   CCACHE_MAXSIZE: 3G
   CCACHE_WRAP: ${{ github.workspace }}/ccache-bin
+  CCACHE_DISABLE: "1"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_UPGRADE: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
 
 jobs:
   build:
-    # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
-    # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: macos-14
+    # macos-15 (Apple Silicon) has prebuilt Homebrew bottles and compiles XNU ~3x faster than Intel
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -69,8 +75,16 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja ccache
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
+          TO_INSTALL=""
+          for pkg in jq gum cmake ninja ccache; do
+            command -v "$pkg" >/dev/null 2>&1 || TO_INSTALL="$TO_INSTALL $pkg"
+          done
+          [ -x /usr/local/bin/bash ] || [ -x /opt/homebrew/bin/bash ] || TO_INSTALL="$TO_INSTALL bash"
+          if [ -n "$TO_INSTALL" ]; then
+            brew install $TO_INSTALL
+          fi
+          # build.sh only checks that xcodes exists (Xcode is preinstalled)
+          sudo mkdir -p /usr/local/bin
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
@@ -146,6 +160,8 @@ jobs:
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+          echo "==> Verifying ginkgo patches inside kernel binary"
+          strings out/kernel.development.sweet | grep -E "GINKGO_BOOTLOADER|GINKGO REBOOT|set aside at"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -153,3 +169,125 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
+  gpu-userland:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode and build deps
+        run: |
+          brew install meson ninja bison
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+
+      - name: Build Mesa 25.0.7 (freedreno + OSMesa) and EAGL GPU stack
+        run: |
+          set -euo pipefail
+          VERSION=25.0.7
+          SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          MACSDK=$(xcrun --sdk macosx --show-sdk-path)
+          CC=$(xcrun --sdk iphoneos -f clang)
+          CXX=$(xcrun --sdk iphoneos -f clang++)
+          B="$PWD/build-gpu"
+          mkdir -p "$B/out" "$B/obj" "$B/inc"
+          if [ ! -f "$SDK/System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h" ]; then
+            ln -s "$MACSDK/System/Library/Frameworks/IOKit.framework/Headers" "$B/inc/IOKit"
+          fi
+          if [ ! -f "$SDK/System/Library/Frameworks/IOSurface.framework/Headers/IOSurfaceRef.h" ]; then
+            ln -s "$MACSDK/System/Library/Frameworks/IOSurface.framework/Headers" "$B/inc/IOSurface"
+          fi
+
+          # Minimal IOKit/IOSurface TBD fallback if not present in iPhoneOS SDK
+          mkdir -p "$B/fw"
+          EXTRA_FW="-F$B/fw"
+          if [ ! -e "$SDK/System/Library/Frameworks/IOKit.framework/IOKit.tbd" ]; then
+            mkdir -p "$B/fw/IOKit.framework"
+            cp "$MACSDK/System/Library/Frameworks/IOKit.framework/IOKit.tbd" "$B/fw/IOKit.framework/" 2>/dev/null || true
+          fi
+
+          cd "$B"
+          curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
+          echo "$SHA256  mesa-$VERSION.tar.xz" | shasum -a 256 -c --quiet
+          tar xJf mesa-$VERSION.tar.xz
+          for p in "$GITHUB_WORKSPACE"/userland/mesa/*.patch; do
+            patch -s --no-backup-if-mismatch -d mesa-$VERSION -p1 < "$p"
+          done
+          rm -rf mesa-$VERSION/src/redwood-drm
+          cp -r "$GITHUB_WORKSPACE/userland/mesa/redwood-drm" mesa-$VERSION/src/redwood-drm
+
+          python3 -m venv venv
+          venv/bin/pip -q install mako pyyaml packaging
+          BISON_DIR=$(brew --prefix bison)/bin
+          export PATH="$B/venv/bin:$BISON_DIR:$PATH"
+
+          cat > cross.ini <<INI
+          [binaries]
+          c = ['$CC', '-target', 'arm64-apple-ios16.0', '-mcpu=cortex-a53', '-isysroot', '$SDK', '-I$B/inc']
+          cpp = ['$CXX', '-target', 'arm64-apple-ios16.0', '-mcpu=cortex-a53', '-isysroot', '$SDK', '-I$B/inc', '-fuse-cxa-atexit']
+          objc = ['$CC', '-target', 'arm64-apple-ios16.0', '-mcpu=cortex-a53', '-isysroot', '$SDK', '-I$B/inc']
+          ar = '$(xcrun -f ar)'
+          ranlib = '$(xcrun -f ranlib)'
+          strip = '$(xcrun -f strip)'
+          pkg-config = 'false'
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'ios'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+          INI
+
+          meson setup build-mesa mesa-$VERSION --cross-file cross.ini --wrap-mode=nofallback \
+            --prefix=/topaz --libdir=lib --buildtype=release -Db_ndebug=true \
+            -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled \
+            -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+            -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= \
+            -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled -Dgallium-xa=disabled \
+            -Dlmsensors=disabled -Dbuild-tests=false
+          ninja -C build-mesa
+
+          $(xcrun -f strip) -x -o out/libOSMesa.8.dylib build-mesa/src/gallium/targets/osmesa/libOSMesa.8.dylib
+          install_name_tool -id /topaz/lib/libOSMesa.8.dylib out/libOSMesa.8.dylib
+          nm -gU out/libOSMesa.8.dylib | awk '$3 ~ /^_gl/ { print substr($3, 2) }' > obj/exported-gl.txt
+
+          python3 "$GITHUB_WORKSPACE/userland/gpu/mkeagl.py" \
+            "$GITHUB_WORKSPACE/userland/gpu/eagl_slots.txt" \
+            "$B/mesa-$VERSION/src/mapi/glapi/registry/gl.xml" \
+            "$B/obj/exported-gl.txt" \
+            "$GITHUB_WORKSPACE/userland/gpu/eagl.c" > "$B/obj/eagl_gen.h"
+
+          DYN="$CC -target arm64-apple-ios16.0 -mcpu=cortex-a53 -isysroot $SDK -I$B/inc -O2"
+          $DYN -dynamiclib -install_name /topaz/lib/libtopaz-gl.dylib \
+            -I"$B/obj" -I"$GITHUB_WORKSPACE/userland/gpu" \
+            -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \
+            out/libOSMesa.8.dylib -o out/libtopaz-gl.dylib \
+            "$GITHUB_WORKSPACE/userland/gpu/eagl.c" "$GITHUB_WORKSPACE/userland/gpu/gl_osmesa.c"
+
+          $DYN -dynamiclib -install_name /topaz/lib/libtopaz-inject.dylib \
+            -framework CoreFoundation -framework IOKit -lobjc \
+            -o out/libtopaz-inject.dylib "$GITHUB_WORKSPACE/userland/gpu/topaz_inject.c"
+
+          $DYN -o out/bbd_wrap "$GITHUB_WORKSPACE/userland/gpu/bbd_wrap.c"
+
+          for f in out/libOSMesa.8.dylib out/libtopaz-gl.dylib out/libtopaz-inject.dylib out/bbd_wrap; do
+            codesign -f -s - "$f"
+          done
+          ls -lh out/
+          (cd out && shasum -a 256 * > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ginkgo-gpu-userland
+          path: build-gpu/out/
